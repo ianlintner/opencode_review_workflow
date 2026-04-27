@@ -1,0 +1,253 @@
+name: OpenCode AI Code Review
+
+# Triggers: automatic on PR events and manual via workflow_dispatch
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to review"
+        required: true
+        type: number
+      model:
+        description: "AI model override (format: provider/model, e.g. anthropic/claude-sonnet-4-5)"
+        required: false
+        default: ""
+        type: string
+      review_focus:
+        description: "Review focus area"
+        required: false
+        default: "general"
+        type: choice
+        options:
+          - general
+          - security
+          - performance
+          - style
+
+# Minimum required permissions for the workflow
+permissions:
+  contents: read
+  pull-requests: write
+  models: read # Required for GitHub Copilot / GitHub Models access
+
+jobs:
+  opencode-review:
+    runs-on: ubuntu-latest
+    name: OpenCode AI Code Review
+    timeout-minutes: 15
+
+    steps:
+      # ── 1. Check out the repository so opencode has file context ──────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── 2. Install Node.js (opencode-ai is distributed as an npm package) ─
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # ── 3. Install the latest release of opencode ─────────────────────────
+      - name: Install opencode
+        run: |
+          npm install -g opencode-ai@latest
+          opencode --version
+
+      # ── 4. Resolve the PR number (automatic vs. manual trigger) ───────────
+      - name: Resolve PR number and metadata
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${{ inputs.pr_number }}"
+          else
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+          fi
+          echo "number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+          gh pr view "$PR_NUMBER" \
+            --json number,title,body,author,additions,deletions,changedFiles,baseRefName,headRefName \
+            > /tmp/pr_meta.json
+
+          PR_TITLE=$(python3 -c "import json; print(json.load(open('/tmp/pr_meta.json')).get('title',''))")
+          echo "title=${PR_TITLE}" >> "$GITHUB_OUTPUT"
+
+      # ── 5. Download the PR diff; cap at 80 KB for model context limits ────
+      - name: Fetch PR diff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr diff "${{ steps.pr.outputs.number }}" > /tmp/pr_diff.txt
+          DIFF_BYTES=$(wc -c < /tmp/pr_diff.txt)
+          echo "Diff size: ${DIFF_BYTES} bytes"
+
+          if [ "$DIFF_BYTES" -eq 0 ]; then
+            echo "No diff found for this PR. Skipping review."
+            echo "DIFF is empty" > /tmp/pr_diff.txt
+          fi
+
+          if [ "$DIFF_BYTES" -gt 81920 ]; then
+            head -c 81920 /tmp/pr_diff.txt > /tmp/pr_diff_capped.txt
+            printf '\n\n[...diff truncated — %s bytes total...]\n' "$DIFF_BYTES" >> /tmp/pr_diff_capped.txt
+            mv /tmp/pr_diff_capped.txt /tmp/pr_diff.txt
+            echo "Diff truncated to 80 KB"
+          fi
+
+      # ── 6. Choose AI model ────────────────────────────────────────────────
+      #
+      # Priority order:
+      #   1. Manual override (workflow_dispatch `model` input)
+      #   2. OPENCODE_MODEL repository variable
+      #   3. First detected API key secret → sensible default model
+      #      - ANTHROPIC_API_KEY  → anthropic/claude-sonnet-4-5
+      #      - OPENAI_API_KEY     → openai/gpt-4o
+      #      - GOOGLE_API_KEY     → google/gemini-2.0-flash
+      #      - OPENROUTER_API_KEY → openrouter/anthropic/claude-sonnet-4-5
+      #      - GITHUB_TOKEN       → github-copilot/gpt-4.1 (requires Copilot plan)
+      #   4. Error if nothing is configured
+      #
+      - name: Detect AI model
+        id: model
+        run: |
+          if [ -n "${{ inputs.model }}" ]; then
+            MODEL="${{ inputs.model }}"
+            SOURCE="manual input"
+          elif [ -n "${{ vars.OPENCODE_MODEL }}" ]; then
+            MODEL="${{ vars.OPENCODE_MODEL }}"
+            SOURCE="OPENCODE_MODEL repository variable"
+          elif [ -n "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
+            MODEL="anthropic/claude-sonnet-4-5"
+            SOURCE="ANTHROPIC_API_KEY"
+          elif [ -n "${{ secrets.OPENAI_API_KEY }}" ]; then
+            MODEL="openai/gpt-4o"
+            SOURCE="OPENAI_API_KEY"
+          elif [ -n "${{ secrets.GOOGLE_API_KEY }}" ]; then
+            MODEL="google/gemini-2.0-flash"
+            SOURCE="GOOGLE_API_KEY"
+          elif [ -n "${{ secrets.OPENROUTER_API_KEY }}" ]; then
+            MODEL="openrouter/anthropic/claude-sonnet-4-5"
+            SOURCE="OPENROUTER_API_KEY"
+          else
+            # Fall back to GitHub Copilot using the built-in GITHUB_TOKEN.
+            # Requires a Copilot subscription; see README for details.
+            MODEL="github-copilot/gpt-4.1"
+            SOURCE="GITHUB_TOKEN (GitHub Copilot fallback)"
+          fi
+          echo "name=${MODEL}" >> "$GITHUB_OUTPUT"
+          echo "Using model: ${MODEL} (source: ${SOURCE})"
+
+      # ── 7. Write a minimal opencode config (no TUI, no auto-update) ───────
+      - name: Configure opencode
+        run: |
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/config.json" << 'OPENCODE_EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "autoshare": false,
+            "autoupdate": false
+          }
+          OPENCODE_EOF
+
+      # ── 8. Run the AI code review ─────────────────────────────────────────
+      #
+      # opencode reads from stdin when it is not a TTY, so piping the diff
+      # appends it to the prompt message automatically.
+      #
+      - name: Run AI code review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Google AI SDK reads GOOGLE_GENERATIVE_AI_API_KEY
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Ensure non-interactive / headless execution
+          CI: "true"
+          NO_COLOR: "1"
+        run: |
+          MODEL="${{ steps.model.outputs.name }}"
+          FOCUS="${{ inputs.review_focus || 'general' }}"
+          PR_TITLE="${{ steps.pr.outputs.title }}"
+          PR_NUMBER="${{ steps.pr.outputs.number }}"
+          PR_META=$(cat /tmp/pr_meta.json)
+
+          case "$FOCUS" in
+            security)
+              FOCUS_GUIDE="Focus primarily on security vulnerabilities, injection risks, authentication flaws, secrets exposure, and insecure patterns."
+              ;;
+            performance)
+              FOCUS_GUIDE="Focus primarily on performance bottlenecks, inefficient algorithms, unnecessary computation, memory issues, and optimization opportunities."
+              ;;
+            style)
+              FOCUS_GUIDE="Focus primarily on code style, readability, naming conventions, documentation quality, and adherence to project conventions."
+              ;;
+            *)
+              FOCUS_GUIDE="Provide a comprehensive review covering correctness, code quality, potential bugs, security, performance, and best practices."
+              ;;
+          esac
+
+          PROMPT="You are an expert code reviewer. Review pull request #${PR_NUMBER} titled '${PR_TITLE}'.
+
+          PR Metadata:
+          ${PR_META}
+
+          Review Instructions: ${FOCUS_GUIDE}
+
+          Structure your response with these exact sections:
+
+          ## Summary
+          Brief overview of what the changes accomplish.
+
+          ## Issues Found
+          List bugs, errors, or problems. Use severity: 🔴 Critical, 🟠 Major, 🟡 Minor.
+          If none found, state 'No issues found.'
+
+          ## Security Considerations
+          Any security concerns, risks, or vulnerabilities.
+          If none, state 'No security concerns identified.'
+
+          ## Suggestions
+          Constructive improvements and best practice recommendations.
+
+          ## Positive Aspects
+          Acknowledge what was done well.
+
+          ## Verdict
+          One of: ✅ Approve / ⚠️ Request Changes / 🔄 Needs Discussion
+
+          The PR diff is provided below:"
+
+          cat /tmp/pr_diff.txt | opencode run "$PROMPT" \
+            --model "$MODEL" \
+            --agent plan \
+            > /tmp/review_output.md 2>&1
+
+          echo "Review complete ($(wc -l < /tmp/review_output.md) lines)."
+
+      # ── 9. Post the review as a PR comment ────────────────────────────────
+      - name: Post review comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUMBER="${{ steps.pr.outputs.number }}"
+          MODEL="${{ steps.model.outputs.name }}"
+          FOCUS="${{ inputs.review_focus || 'general' }}"
+
+          {
+            echo "## 🤖 OpenCode AI Code Review"
+            echo ""
+            echo "> **Model:** \`${MODEL}\` | **Focus:** \`${FOCUS}\` | **Powered by:** [opencode](https://opencode.ai)"
+            echo ""
+            cat /tmp/review_output.md
+            echo ""
+            echo "---"
+            echo "<sub>To re-run this review manually: **Actions** → **OpenCode AI Code Review** → **Run workflow**.</sub>"
+          } > /tmp/comment.md
+
+          gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md

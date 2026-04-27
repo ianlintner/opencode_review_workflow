@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoshare": false,
+  "autoupdate": false,
+
+  "instructions": "You are a code review assistant. Analyze diffs thoroughly, identify bugs, security risks, and improvement opportunities. Be concise and actionable.",
+
+  "model": "anthropic/claude-sonnet-4-5",
+
+  "provider": {}
+}
