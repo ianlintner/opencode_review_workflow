@@ -223,12 +223,24 @@ jobs:
 
           The PR diff is provided below:"
 
-          cat /tmp/pr_diff.txt | opencode run "$PROMPT" \
-            --model "$MODEL" \
-            --agent plan \
-            > /tmp/review_output.md 2>&1
-
-          echo "Review complete ($(wc -l < /tmp/review_output.md) lines)."
+          # Run opencode: stdout → review file, stderr → Actions log (visible on failure)
+          if cat /tmp/pr_diff.txt | opencode run "$PROMPT" \
+              --model "$MODEL" \
+              --agent plan \
+              --dangerously-skip-permissions \
+              > /tmp/review_output.md; then
+            echo "Review complete ($(wc -l < /tmp/review_output.md) lines)."
+          else
+            EXIT_CODE=$?
+            echo "::error::opencode exited with code ${EXIT_CODE}. Check the output above for details."
+            # Write a fallback message so the comment step still posts something useful
+            printf '> ⚠️ The AI code review could not be completed (opencode exit code %s).\n' "$EXIT_CODE" \
+              > /tmp/review_output.md
+            printf '> Check the [Actions log](%s) for details.\n' \
+              "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >> /tmp/review_output.md
+            exit "$EXIT_CODE"
+          fi
 
       # ── 9. Post the review as a PR comment ────────────────────────────────
       - name: Post review comment
